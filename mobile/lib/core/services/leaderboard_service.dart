@@ -258,7 +258,12 @@ class LeaderboardService {
         grouped.putIfAbsent(week, () => []).add({
           'title': title.isNotEmpty ? title : (amount >= 0 ? 'Bonus Points' : 'Point Deduction'),
           'icon': '✏️',
-          'date': fmtDate(createdAt),
+          // The day the points are FOR, not the day the admin typed them in.
+          // A correction for 17 Nov added on the morning of the 18th read as
+          // a second entry on the 18th, so members thought someone scored 150
+          // in one day.
+          'date': fmtDate(txDate.isNotEmpty ? txDate : createdAt),
+          '_day': txDate.isNotEmpty ? txDate : createdAt,
           'status': 'approved',
           'points': amount,
           'admin_hint': adminName.isNotEmpty ? 'Added by $adminName' : 'Added by admin',
@@ -279,6 +284,7 @@ class LeaderboardService {
           'title': title,
           'icon': task?['icon'] as String? ?? '📋',
           'date': fmtDate(displayDate),
+          '_day': displayDate,
           'status': 'missed',
           'points': task?['points'] as int? ?? 0,
         });
@@ -307,6 +313,7 @@ class LeaderboardService {
             'title': task?['title'] as String? ?? 'Task',
             'icon': task?['icon'] as String? ?? '📋',
             'date': fmtDate(subDateR.isNotEmpty ? subDateR : createdAt),
+            '_day': subDateR.isNotEmpty ? subDateR : createdAt,
             'status': 'rejected',
             'points': 0,
             'admin_hint': (sub?['rejection_reason'] as String?)?.trim(),
@@ -320,10 +327,27 @@ class LeaderboardService {
           'title': task?['title'] as String? ?? rawReason,
           'icon': task?['icon'] as String? ?? '📋',
           'date': fmtDate(subDate.isNotEmpty ? subDate : createdAt),
+          '_day': subDate.isNotEmpty ? subDate : createdAt,
           'status': 'approved',
           'points': net,
         });
       }
+    }
+
+    // Rows arrive in ledger order (created_at), so a correction for an earlier
+    // day sat below later days. Order each week by the day shown instead,
+    // keeping ledger order within a day.
+    for (final rows in grouped.values) {
+      final indexed = rows.asMap().entries.toList()
+        ..sort((a, b) {
+          final da = (a.value['_day'] as String? ?? '');
+          final db = (b.value['_day'] as String? ?? '');
+          final c = da.substring(0, min(10, da.length)).compareTo(db.substring(0, min(10, db.length)));
+          return c != 0 ? c : a.key.compareTo(b.key);
+        });
+      rows
+        ..clear()
+        ..addAll(indexed.map((e) => e.value..remove('_day')));
     }
 
     return (grouped, startDate);
