@@ -114,8 +114,12 @@ type AIResult = {
   // Why the model said approved=false. Only 'wrong_activity' and 'not_genuine'
   // are grounds to reject outright; everything else goes to a human.
   reject_kind?: 'wrong_activity' | 'not_genuine' | 'count_short' | 'audio_only' | 'other' | null
+  // Hold tasks only: where the continuous hold starts and ends, in seconds
+  // from the start of the clip.
+  hold_start_s?: number | null
+  hold_end_s?: number | null
 }
-type Decision = { status: 'approved' | 'rejected' | 'needs_review'; feedback: string; confidence: number; model?: 'flash' | 'pro' | null }
+type Decision = { status: 'approved' | 'rejected' | 'needs_review'; feedback: string; confidence: number; model?: 'flash' | 'pro' | null; holdSeconds?: number | null }
 type GenOpts = { thinkingBudget?: number; maxOutputTokens?: number }
 
 // Duration and size come free with the status call -- Gumlet returns them on
@@ -173,6 +177,25 @@ function extractTierThreshold(tier: Tier): { value: number; unit: string } | nul
     : 'km'
   return { value, unit }
 }
+
+/// Seconds a HOLD tier demands ("30 sec", "2 min"), or null for anything else.
+///
+/// A hold is timed, not counted, which is why it can be checked when reps
+/// cannot: the clip's own length is a hard ceiling on how long anyone held, and
+/// the start and end of a static position survive 1 fps sampling where the
+/// bottom of a fast rep does not.
+function holdTargetSeconds(tier: Tier | null): number | null {
+  if (!tier) return null
+  const t = extractTierThreshold(tier)
+  if (!t) return null
+  if (t.unit === 'seconds') return t.value
+  if (t.unit === 'minutes') return t.value * 60
+  return null
+}
+
+// A borderline hold (within this of the tier) earns the tier. Matches the
+// leeway admins write into hold tasks ("within about 3 seconds").
+const HOLD_LEEWAY_SECONDS = 3
 
 // Gumlet signed URL: HMAC-SHA1 (hex) over the path + expiry, keyed with the
 // BASE64-DECODED sign secret. Verified on a real asset 13 Nov 2026 -- the raw
@@ -338,9 +361,12 @@ function buildVideoPrompt(
   referenceCount = 0,
   requiredReps: number | null = null,
   durationSeconds: number | null = null,
+  holdTarget: number | null = null,
 ): string {
   const hasReference = referenceCount > 0
-  const req = claimedTier ? extractRequiredCount(claimedTier) : requiredReps
+  // A hold tier's number is seconds, not reps -- "30 sec" must not be read as
+  // "30 reps" and run through the seconds-per-rep sanity check.
+  const req = holdTarget != null ? null : (claimedTier ? extractRequiredCount(claimedTier) : requiredReps)
   const jobCount = hasReference ? 'FOUR' : 'THREE'
   const identityJob = hasReference ? `
 
@@ -355,10 +381,10 @@ This never rejects anyone on its own — a human reviews every "different".` : '
   // The model cannot see how long the clip is, so it happily called a 1-second
   // video "20 jumping jacks". Stating the measured duration and the target lets
   // it apply the obvious physical sanity check.
-  const factsBlock = (durationSeconds != null || req != null) ? `
+  const factsBlock = (durationSeconds != null || req != null || holdTarget != null) ? `
 
 MEASURED FACTS (from the file itself, not from the member):
-${durationSeconds != null ? `- This video is ${durationSeconds} seconds long.\n` : ''}${req != null ? `- The task asks for ${req} reps.\n` : ''}${(durationSeconds != null && req != null) ? `- That is ${(durationSeconds / req).toFixed(2)} seconds per rep. A real full-range rep takes roughly 0.8-1.5 seconds, so far below that means the reps are NOT all present in this clip, whatever it appears to show.\n` : ''}` : ''
+${durationSeconds != null ? `- This video is ${durationSeconds} seconds long.\n` : ''}${holdTarget != null ? `- The member claims ONE continuous hold of at least ${holdTarget} seconds.\n` : ''}${req != null ? `- The task asks for ${req} reps.\n` : ''}${(durationSeconds != null && req != null) ? `- That is ${(durationSeconds / req).toFixed(2)} seconds per rep. A real full-range rep takes roughly 0.8-1.5 seconds, so far below that means the reps are NOT all present in this clip, whatever it appears to show.\n` : ''}` : ''
 
   return `You are a fair AI reviewer for a wellness challenge app reviewing a VIDEO. You have ${jobCount} jobs.
 
@@ -376,14 +402,22 @@ Members are supposed to film themselves on a phone. Report what you see in "auth
   • "unclear" — you genuinely cannot tell.
 Judge only what is visible. An ordinary gym or good lighting alone is NOT evidence of a download — many members train in gyms.
 
-JOB 3 — COUNT CAREFULLY (this is where mistakes happen).
+${holdTarget != null ? `JOB 3 — TIME THE HOLD (use timestamps, do not count in your head).
+  • Find the moment the member is FIRST fully in the hold position (body off the floor, held still). That is hold_start_s, in seconds from the start of the video.
+  • Find the moment the hold ENDS: they drop, rest the chest/hips/body on the floor, or stand up. If they hold until the video ends, use the video's end. That is hold_end_s.
+  • If they rest and start again, report ONLY the first continuous hold.
+  • Setting up, getting into position, picking up the phone and walking away are NOT part of the hold.
+  • Report what you saw, even if it is below the claim. Never stretch the numbers to reach ${holdTarget} seconds.
+  • Put hold_end_s minus hold_start_s in "read.value" with unit "seconds".
+  • A hold that is shorter than the claim is NOT cheating: keep approved=true if it is a genuine attempt at the right exercise. Timing is decided separately.
+` : `JOB 3 — COUNT CAREFULLY (this is where mistakes happen).
 The video is sampled at a low frame rate, so fast reps can fall between frames. Count deliberately:
   • Watch the clip chronologically from start to finish.
   • Count each rep as one full cycle (start position → full range of motion → back to start). For a hold like plank, count the seconds held instead.
   • Reps can happen quickly — look for partial reps at the edges and do NOT skip any.
   • If you cannot clearly see a rep actually happen, do NOT invent it. Never guess a number up or down to match the target.
   • Put your best honest integer in "read.value" and the unit in "read.unit" ("reps" or "seconds"). Use null ONLY if it is genuinely uncountable.
-
+`}
 ${identityJob}
 
 Always give an honest "confidence" between 0 and 1 for your verdict. Never omit it and never send 0 unless you truly have no basis at all — a missing or zero confidence sends the member to a human queue.
@@ -397,7 +431,7 @@ If approved=false, classify WHY in "reject_kind":
 Be honest here. Missing or inaudible counting on its own is audio_only, never count_short.
 
 Respond JSON only:
-{"approved":true|false,"confidence":0.0-1.0,"issues":["short"],"feedback":"ONLY if approved=false: 1 sentence why (wrong activity / fake). Empty otherwise.","read":{"value":<rep or second count, or null>,"unit":"reps|seconds|null"},"authenticity":"self_recorded|downloaded|screen_recording|unclear","reject_kind":"wrong_activity|not_genuine|count_short|audio_only|other"${hasReference ? ',"same_person":"same|different|unclear"' : ''}}`
+{"approved":true|false,"confidence":0.0-1.0,"issues":["short"],"feedback":"ONLY if approved=false: 1 sentence why (wrong activity / fake). Empty otherwise.","read":{"value":<rep or second count, or null>,"unit":"reps|seconds|null"},"authenticity":"self_recorded|downloaded|screen_recording|unclear","reject_kind":"wrong_activity|not_genuine|count_short|audio_only|other"${holdTarget != null ? ',"hold_start_s":<number or null>,"hold_end_s":<number or null>' : ''}${hasReference ? ',"same_person":"same|different|unclear"' : ''}}`
 }
 
 function buildImagePrompt(taskTitle: string, taskDesc: string, numericTarget: { value: number; unit: string } | null, taskPoints: number): string {
@@ -679,9 +713,10 @@ async function decideVideo(
   requiredReps: number | null = null,
   durationSeconds: number | null = null,
   sizeBytes: number | null = null,
+  holdTarget: number | null = null,
 ): Promise<Decision> {
   const hasReference = references.length > 0
-  const prompt = buildVideoPrompt(taskTitle, taskDesc, claimedTier, taskPoints, references.length, requiredReps, durationSeconds)
+  const prompt = buildVideoPrompt(taskTitle, taskDesc, claimedTier, taskPoints, references.length, requiredReps, durationSeconds, holdTarget)
 
   // Anything too large to hold in memory goes to Gemini as a stream. Below
   // that, buffer as before -- the buffered path also lets Pro reuse the bytes
@@ -712,6 +747,17 @@ async function decideVideo(
   //   genuine -> approve   |   fake / wrong activity -> reject (confirmed by Pro)
   const flash = await runModel(GEMINI_FLASH, { thinkingBudget: FLASH_THINKING_BUDGET, maxOutputTokens: VIDEO_MAX_OUTPUT_TOKENS })
   const fConf = clamp01(flash.confidence ?? 0)
+  // Hold length from Flash's own timestamps, clamped to the clip. Carried on
+  // every verdict below so the handler can compare it with the claimed tier.
+  let holdSeconds: number | null = null
+  if (holdTarget != null) {
+    const hs = Number(flash.hold_start_s), he = Number(flash.hold_end_s)
+    if (Number.isFinite(hs) && Number.isFinite(he) && he > hs && hs >= 0) {
+      const end = durationSeconds != null ? Math.min(he, durationSeconds) : he
+      holdSeconds = Math.max(0, Math.round(end - hs))
+    }
+  }
+  const done = (d: Decision): Decision => ({ ...d, holdSeconds })
   // Escalate only when Flash actually doubts the video's ORIGIN.
   //
   // `approved` was being read as "suspects a fake", but the model folds its rep
@@ -750,12 +796,12 @@ async function decideVideo(
   // a wrongly-accused member is far worse than a missed cheat. It routes to a
   // human instead, whatever the activity verdict was.
   if (hasReference && flash.same_person === 'different') {
-    return {
+    return done({
       status: 'needs_review',
       feedback: 'The person in this video looks different from this member\'s earlier submissions — please confirm.',
       confidence: fConf,
       model: 'flash',
-    }
+    })
   }
 
   // A clip that is not the member's own recording goes to a human, never to a
@@ -764,14 +810,14 @@ async function decideVideo(
   // far worse than costing an admin one review. This is the path Nimish
   // Somani's produced fitness clip took through on 16 Aug.
   if (flash.authenticity === 'downloaded' || flash.authenticity === 'screen_recording') {
-    return {
+    return done({
       status: 'needs_review',
       feedback: flash.authenticity === 'screen_recording'
         ? 'This looks like a recording of another screen rather than a original video — please confirm.'
         : 'This looks like it may be a downloaded clip rather than the member\'s own recording — please confirm.',
       confidence: fConf,
       model: 'flash',
-    }
+    })
   }
 
   // Genuine (or unsure) -> approve on the cheap Flash path. No count gate.
@@ -780,9 +826,9 @@ async function decideVideo(
   // with ai_confidence = 0.000 because the model omitted the field entirely.
   if (!flashFlagsFake) {
     if (fConf <= 0) {
-      return { status: 'needs_review', feedback: 'The AI could not judge this video confidently — please confirm.', confidence: fConf, model: 'flash' }
+      return done({ status: 'needs_review', feedback: 'The AI could not judge this video confidently — please confirm.', confidence: fConf, model: 'flash' })
     }
-    return { status: 'approved', feedback: '', confidence: fConf, model: 'flash' }
+    return done({ status: 'approved', feedback: '', confidence: fConf, model: 'flash' })
   }
 
   // Flash suspects fake / wrong activity -> confirm with Pro before rejecting so
@@ -796,7 +842,7 @@ async function decideVideo(
     // Throttled Pro -> let the handler auto-retry (throw) instead of dumping to admin.
     if (isTransientError(msg)) throw e
     // Pro unavailable -> don't hard-reject on Flash alone; a human confirms.
-    return { status: 'needs_review', feedback: 'Could not fully verify this video — please confirm the exercise.', confidence: fConf, model: 'flash' }
+    return done({ status: 'needs_review', feedback: 'Could not fully verify this video — please confirm the exercise.', confidence: fConf, model: 'flash' })
   }
   const pConf = clamp01(pro.confidence ?? 0)
   if (pro.approved === false && pConf >= 0.55) {
@@ -816,21 +862,21 @@ async function decideVideo(
     // where an admin can see the video and decide.
     const groundsToReject = pro.reject_kind === 'wrong_activity' || pro.reject_kind === 'not_genuine'
     if (groundsToReject) {
-      return { status: 'rejected', feedback: pro.feedback || 'This video does not clearly show you performing the required exercise. Please re-record showing the full exercise.', confidence: pConf, model: 'pro' }
+      return done({ status: 'rejected', feedback: pro.feedback || 'This video does not clearly show you performing the required exercise. Please re-record showing the full exercise.', confidence: pConf, model: 'pro' })
     }
     // Silence is not cheating. Members did the reps and simply forgot to count
     // aloud, or their phone mic picked up nothing. Failing them for that
     // punishes the recording, not the effort, so approve.
     if (pro.reject_kind === 'audio_only') {
-      return { status: 'approved', feedback: '', confidence: pConf, model: 'pro' }
+      return done({ status: 'approved', feedback: '', confidence: pConf, model: 'pro' })
     }
-    return {
+    return done({
       status: 'needs_review',
       // The member must not be told a rep number the AI cannot stand behind.
       feedback: 'Our automated check could not fully confirm this one, so a person is reviewing it.',
       confidence: pConf,
       model: 'pro',
-    }
+    })
   }
 
   // Pro disagrees with Flash. We reach here ONLY because Flash already suspected
@@ -841,12 +887,12 @@ async function decideVideo(
   //
   // Cost is small and measured: only 6 of 776 Task-0 submissions (0.8%) reached
   // the Pro escalation at all, so this adds a handful of reviews per task.
-  return {
+  return done({
     status: 'needs_review',
     feedback: 'Our automated checks disagreed on this video — please confirm the exercise.',
     confidence: pConf,
     model: 'pro',
-  }
+  })
 }
 
 Deno.serve(async (req: Request) => {
@@ -931,6 +977,9 @@ Deno.serve(async (req: Request) => {
     // first-time analysis never sets it, so that path is unaffected.
     const retryAnchor: string = sd.ai_started_at ?? submittedAt
     const minVideoSeconds: number | null = sd.tasks?.min_video_seconds ?? null
+    // Seconds the claimed tier demands, for timed holds (plank). Null for
+    // everything else, which then decides exactly as before.
+    const holdTarget: number | null = holdTargetSeconds(claimedTier)
     // Rep target for the "common sense" duration check in the prompt: the tier
     // if there is one, otherwise the first number in the task text.
     const requiredReps: number | null = claimedTier
@@ -1025,6 +1074,30 @@ Deno.serve(async (req: Request) => {
         return new Response(JSON.stringify({ aiStatus: 'rejected', reason: 'too_short', seconds: videoSeconds }), { status: 200 })
       }
 
+      // A clip shorter than the claimed hold cannot contain it. This is the
+      // file's own measured length, not the model's opinion, so it rejects
+      // outright, before any AI spend, and names the tier the clip could
+      // support so the member can resubmit at once.
+      if (holdTarget != null && videoSeconds != null && videoSeconds < holdTarget - HOLD_LEEWAY_SECONDS) {
+        const fits = (tiers ?? [])
+          .map(t => ({ t, secs: holdTargetSeconds(t) }))
+          .filter(x => x.secs != null && x.secs - HOLD_LEEWAY_SECONDS <= videoSeconds!)
+          .sort((a, b) => b.secs! - a.secs!)[0]
+        const hint = fits ? ` If you held for ${fits.t.label}, choose that option and upload again.` : ' Please record the full hold in one take and upload again.'
+        const msg = `Your video is ${videoSeconds} seconds long, so it cannot show a ${holdTarget}-second hold.${hint}`
+        await supabase.from('task_submissions').update({
+          ai_status: 'rejected', ai_feedback: msg, ai_confidence: 1,
+          status: 'rejected', rejection_reason: msg, reviewed_at: new Date().toISOString(),
+        }).eq('id', submissionId).eq('ai_started_at', claimToken)
+        await supabase.from('feed_items').insert({
+          org_id: orgId, type: 'submission_rejected',
+          title: `Your ${taskTitle} submission was not approved`,
+          content: msg, is_auto_generated: true, author_id: sub.user_id,
+          challenge_id: sub.challenge_id ?? null,
+        })
+        return new Response(JSON.stringify({ aiStatus: 'rejected', reason: 'shorter_than_hold', seconds: videoSeconds }), { status: 200 })
+      }
+
       // Re-used video, caught before a single AI token is spent.
       //
       // The host renders the thumbnail from a fixed frame, so an identical source
@@ -1095,11 +1168,29 @@ Deno.serve(async (req: Request) => {
       // lookup/fetch problem. Analysis proceeds exactly as before when absent.
       const identityRefs = await fetchIdentityAnchors(sub.user_id, orgId, submissionId)
       try {
-        decision = await decideVideo(videoUrl ?? '', taskTitle, taskDesc, claimedTier, taskPoints, identityRefs, requiredReps, videoSeconds, videoSize)
+        decision = await decideVideo(videoUrl ?? '', taskTitle, taskDesc, claimedTier, taskPoints, identityRefs, requiredReps, videoSeconds, videoSize, holdTarget)
       } catch (e) {
         const errMsg = e instanceof Error ? e.message : String(e)
         console.error('[analyze-submission/video]', errMsg)
         return await requeueOrReview(errMsg, `Video analysis failed: ${errMsg}`)
+      }
+
+      // Hold timing. The model's measured hold is compared with the claimed
+      // tier, but a short reading only ever sends the video to a person: the
+      // timestamps have not yet been checked against enough real plank videos
+      // to take points away on their word. Recorded either way so they can be.
+      if (holdTarget != null) {
+        console.log('[video/hold]', JSON.stringify({ submissionId, holdTarget, holdSeconds: decision.holdSeconds ?? null, videoSeconds, status: decision.status }))
+        if (decision.holdSeconds != null) {
+          await supabase.from('task_submissions').update({ ai_read_value: decision.holdSeconds }).eq('id', submissionId).eq('ai_started_at', claimToken)
+        }
+        if (decision.status === 'approved' && decision.holdSeconds != null && decision.holdSeconds < holdTarget - HOLD_LEEWAY_SECONDS) {
+          decision = {
+            ...decision,
+            status: 'needs_review',
+            feedback: `AI timed the continuous hold at about ${decision.holdSeconds} seconds, but the claimed tier is ${holdTarget} seconds (video is ${videoSeconds ?? '?'} s). Check the video and approve at the tier the hold reached.`,
+          }
+        }
       }
     } else {
       // ---- IMAGE (GPT-4o + pHash) ----
