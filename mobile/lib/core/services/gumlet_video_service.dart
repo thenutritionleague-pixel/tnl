@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:typed_data';
-import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'part_upload/part_upload.dart';
 
 class GumletUploadFailedException implements Exception {
   final String message;
@@ -43,7 +44,9 @@ List<PartRange> planParts(int total, int partSize) {
 class GumletVideoService {
   static final _client = Supabase.instance.client;
 
-  static const _partRetries = 3; // per-part attempts before giving up
+  // Per-part attempts before giving up. A part now fails only on a real stall
+  // or error, not on a slow link, so a few more attempts are cheap.
+  static const _partRetries = 5;
   static const _callRetries = 3; // edge-function calls (init / complete)
 
   /// Call the gumlet-upload edge function, retrying network blips.
@@ -121,6 +124,10 @@ class GumletVideoService {
           part: part,
           urls: urls,
           chunk: Uint8List.sublistView(bytes, part.start, part.end),
+          // Byte-level progress. It used to move once per 8 MB part, so at the
+          // 1-2 Mbps many members upload at, the bar sat on 0% for a minute or
+          // more and people gave up thinking it had frozen.
+          onSent: (sent) => onProgress?.call((part.start + sent) / total),
         );
         done.add({'PartNumber': part.number, 'ETag': etag});
         onProgress?.call(part.end / total);
@@ -140,24 +147,25 @@ class GumletVideoService {
     required PartRange part,
     required List<String> urls,
     required Uint8List chunk,
+    void Function(int sent)? onSent,
   }) async {
     Object? lastErr;
     for (int attempt = 0; attempt < _partRetries; attempt++) {
       if (attempt > 0) await Future.delayed(Duration(seconds: attempt * 2)); // 2s, 4s
       try {
-        // A stalled mobile connection (4G handoff, lift, dead spot) would hang
-        // forever with no timeout and freeze the progress bar. 8 MB needs a
-        // generous budget on a slow link.
-        final res = await http
-            .put(Uri.parse(urls[part.number - 1]), body: chunk)
-            .timeout(const Duration(seconds: 120));
-        if (res.statusCode == 200) {
-          final etag = res.headers['etag'] ?? res.headers['ETag'];
+        // A stalled connection (4G handoff, lift, dead spot) is cut off after
+        // 60 s with no bytes moving. This used to be a fixed 120 s for the
+        // whole 8 MB part, which a link under ~0.5 Mbps can never meet: every
+        // attempt timed out and restarted the same part, so the upload never
+        // got past 0%. Twelve plank uploads died that way on 2 Dec.
+        final res = await putPart(urls[part.number - 1], chunk, onSent: onSent);
+        if (res.status == 200) {
+          final etag = res.etag;
           if (etag != null && etag.isNotEmpty) return etag;
           lastErr = GumletUploadFailedException('part ${part.number}: no ETag');
           continue;
         }
-        if (res.statusCode == 403) {
+        if (res.status == 403) {
           // Presigned URLs expire after an hour; a slow member can outlast one.
           final r = await _call({
             'action': 'resign',
@@ -168,7 +176,7 @@ class GumletVideoService {
           if (fresh != null) urls[part.number - 1] = fresh;
         }
         lastErr = GumletUploadFailedException(
-            'part ${part.number} failed (${res.statusCode})');
+            'part ${part.number} failed (${res.status})');
       } catch (e) {
         lastErr = e; // network drop / timeout -> retry this part
       }
