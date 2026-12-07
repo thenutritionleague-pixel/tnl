@@ -11,6 +11,7 @@ import '../../../core/services/profile_service.dart';
 import '../../../core/utils/session_mixin.dart';
 import '../../../core/utils/org_date_utils.dart';
 import '../../../core/theme/theme_colors.dart';
+import '../../../core/logic/member_view.dart';
 
 class TasksScreen extends StatefulWidget {
   const TasksScreen({super.key});
@@ -167,7 +168,13 @@ class _TasksScreenState extends State<TasksScreen>
   }
 
   /// Past days the member can still fix: a rejected submission with nothing
-  /// successful for that same task and day.
+  /// successful for that same task and day, still inside its resubmit window.
+  ///
+  /// The window is the same rule History applies (resubmitWindowOpen). Without
+  /// it the banner promised "you can still earn these" for days History had
+  /// already closed, so a member tapped through to cards that said "This day
+  /// is now closed" -- for a week, on rejections an admin had long since
+  /// settled with manual points.
   ///
   /// Today is excluded because the task card already shows "Resubmit" for it.
   /// Members kept missing the small History chip in the header, so 57 members
@@ -184,7 +191,14 @@ class _TasksScreenState extends State<TasksScreen>
     var n = 0;
     for (final rows in byDay.values) {
       final settled = rows.any((r) => r['status'] != 'rejected');
-      if (!settled && rows.any((r) => r['status'] == 'rejected')) n++;
+      if (settled) continue;
+      final now = DateTime.now();
+      final open = rows.any((r) {
+        if (r['status'] != 'rejected') return false;
+        final raw = r['reviewed_at'] as String?;
+        return resubmitWindowOpen(raw == null ? null : DateTime.tryParse(raw)?.toLocal(), now);
+      });
+      if (open) n++;
     }
     return n;
   }
