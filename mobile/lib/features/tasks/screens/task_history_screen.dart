@@ -51,12 +51,25 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen>
         profile['org_id'] as String,
         orgTimezone: orgTz,
       );
+      // A rejection the member already replaced is history, not a to-do. When
+      // the same task and day has an approved or pending entry, the old
+      // rejected card only added a red note -- and, inside the resubmit
+      // window, a Resubmit button -- next to a day that was already done.
+      final settledDays = <String>{
+        for (final s in subs)
+          if (s['status'] != 'rejected') '${s['task_id']}|${s['submitted_date']}',
+      };
+      final visible = subs
+          .where((s) =>
+              s['status'] != 'rejected' ||
+              !settledDays.contains('${s['task_id']}|${s['submitted_date']}'))
+          .toList();
       if (mounted) {
         setState(() {
           _profileId = profile['id'] as String;
           _orgId = profile['org_id'] as String;
           _orgTimezone = orgTz;
-          _history = subs;
+          _history = visible;
           _loading = false;
         });
       }
